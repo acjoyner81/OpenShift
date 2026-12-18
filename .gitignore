@@ -1,0 +1,46 @@
+# Operating system / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Local environment files
+.env
+.env.*
+!.env.example
+*.local
+
+# Secrets and credentials — never commit real values
+# Create them at deploy time instead, e.g.:
+#   oc create secret generic mysql-secret \
+#     --from-literal=MYSQL_ROOT_PASSWORD=... \
+#     --from-literal=MYSQL_DATABASE=... \
+#     --from-literal=MYSQL_USER=... \
+#     --from-literal=MYSQL_PASSWORD=...
+*secret*.yml
+*secret*.yaml
+*_secret*.yml
+*_secret*.yaml
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+
+# OpenShift / Kubernetes local state
+.kube/
+kubeconfig
+kubeconfig.*
+*.kubeconfig
+k8s-local/
+oc-debug/
+tmp/
+*.log
+
+# Rendered / generated output
+*-rendered.yml
+*-rendered.yaml
+rendered/
