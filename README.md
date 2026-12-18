@@ -27,6 +27,90 @@ oc get pods          # baseline: whatever is already running
 
 The commands below were run in the `default` namespace.
 
+## Run it locally — or in the Red Hat Developer Sandbox
+
+Two free ways to get a cluster for these manifests:
+
+### Option A: OpenShift Local (CRC) on your own machine
+
+[Red Hat OpenShift Local](https://developers.redhat.com/products/openshift-local/overview)
+(formerly Red Hat CodeReady Containers, `crc`) runs a single-node OpenShift
+Container Platform cluster in a VM on your laptop (macOS, Windows, or Linux),
+so the manifests in this repo run exactly as they did when these notes were
+written — the node shows up as `crc` in `oc get pods -o wide`.
+
+Minimum resources for the OpenShift Container Platform preset are roughly
+4 physical CPU cores, 10.5 GB free memory, and 35 GB disk space (see the
+[CRC installation docs](https://crc.dev/docs/installing/) for current
+requirements, including macOS 15+ on Macs).
+
+```sh
+# 1. Create a free Red Hat account, then download OpenShift Local for your OS
+#    from the link above. Also copy/download your pull-secret.txt — `crc start`
+#    needs it. On macOS/Windows, run the guided installer from the archive.
+
+# 2. One-time host setup (downloads/caches the VM image in ~/.crc;
+#    may ask for your sudo password)
+crc setup
+
+# 3. Start the cluster (prompts for the pull secret if not passed with -p)
+crc start -p ~/Downloads/pull-secret.txt
+
+# 4. `crc start` prints the web console URL
+#    (https://console-openshift-console.apps-crc.testing) and the
+#    kubeadmin/developer passwords — don't commit those anywhere.
+#    Point `oc` at the cluster and log in:
+eval $(crc oc-env)
+oc login -u developer https://api.crc.testing:6443
+
+# 5. Day-to-day lifecycle
+crc status           # is the cluster up?
+crc stop             # shut the VM down (keep the data)
+crc delete           # tear the instance down (e.g. before upgrading crc)
+```
+
+Notes:
+
+- This is a single-node, ephemeral learning cluster: control plane and worker
+  run on the same VM, and it does not behave like a production multi-node
+  cluster (no automatic updates, no nested virtualization).
+- Because it is local, your work survives until you `crc delete` — unlike the
+  Sandbox below, there is no 30-day clock.
+
+### Option B: Red Hat Developer Sandbox (hosted, 30 days at a time)
+
+If your laptop can't run a VM, the
+[Red Hat Developer Sandbox](https://developers.redhat.com/developer-sandbox)
+gives you a free, no-credit-card-required OpenShift environment on a shared,
+multi-tenant Red Hat cluster, pre-configured with developer tools (Helm
+catalog, builder images, OpenShift Dev Spaces, pipelines, and more).
+
+**The catch: a Sandbox is active for 30 days at a time, and when the trial
+expires its resources are deleted** — pods, deployments, everything in the
+environment goes away. Plan around it:
+
+- The sandbox provides a fixed developer project/namespace
+  (typically `<your_username>-dev`); unlike a local CRC cluster you don't
+  create projects freely. Use that namespace for the commands in this repo.
+- Keep the source of truth in git (that's what this repo is for): when a
+  trial ends, start a fresh 30-day sandbox and re-apply the manifests with
+  the same `oc create -f ...` / `oc apply -f ...` commands below.
+- Export anything not in git *before* the trial expires
+  (`oc export` / `oc get ... -o yaml`), then re-import it into the next
+  sandbox. A sandbox can be renewed/restarted after it expires — see the
+  [Sandbox FAQ](https://developers.redhat.com/developer-sandbox/FAQ).
+- Per the FAQ, individual pods are also automatically deleted after
+  12 consecutive hours (start a new one as needed), so don't treat a sandbox
+  pod as long-lived storage.
+
+| | OpenShift Local (`crc`) | Developer Sandbox |
+| --- | --- | --- |
+| Where it runs | VM on your laptop | Red Hat-hosted shared cluster |
+| Cost / limits | Free with a Red Hat account; limited by your machine | Free, no credit card; quota-limited per user |
+| Lifetime | Until you stop/delete it | **30 days, then resources are deleted** |
+| Projects | Create freely, like the sessions in this repo | Fixed `<username>-dev` (and `-stage`) projects |
+| Best for | Reproducing these notes offline, repeatedly | Trying OpenShift without installing anything |
+
 ## 1. Pod
 
 ```sh
