@@ -63,10 +63,32 @@ crc start -p ~/Downloads/pull-secret.txt
 eval $(crc oc-env)
 oc login -u developer https://api.crc.testing:6443
 
+#    ...or log in as the cluster administrator. `crc start` generates the
+#    kubeadmin password and stores it in ~/.crc/machines/crc/:
+oc login https://api.crc.testing:6443 -u kubeadmin \
+  -p "$(cat ~/.crc/machines/crc/kubeadmin-password)"
+
 # 5. Day-to-day lifecycle
 crc status           # is the cluster up?
 crc stop             # shut the VM down (keep the data)
 crc delete           # tear the instance down (e.g. before upgrading crc)
+```
+
+#### SSH into the CRC node
+
+The single CRC VM also accepts SSH (user `core`, forwarded port 2222). This is
+handy for looking at the node itself — journal/system services, files under
+`/etc`, `podman` — things `oc` doesn't reach:
+
+```sh
+ssh -i ~/.crc/machines/crc/id_ed25519 -p 2222 core@127.0.0.1
+```
+
+`crc` can run the same SSH for you without remembering the key path or port:
+
+```sh
+crc ssh                  # interactive shell on the node
+crc ssh -- systemctl status   # run a single command on the node
 ```
 
 Notes:
