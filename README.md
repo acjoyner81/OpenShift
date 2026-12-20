@@ -12,7 +12,10 @@ with the `oc` commands used and the common syntax mistakes made along the way.
 | `pod.yml` | `Pod/nginx-app` | Standalone NGINX pod (container port 8080) |
 | `service.yml` | `Service/nginx-application` | `NodePort` service, port 80 → targetPort 8080, selector `app: nginx` |
 | `deployment.yml` | `Deployment/nginx-application` | NGINX Deployment, 2 replicas (`app: nginx`) |
-| `deployment-mysql.yml` | `Deployment/mysql` | MySQL Deployment (port 3306); env vars come from a Secret via `secretKeyRef` |
+| `mysql-deployment.yml` | `Deployment/mysql` | MySQL Deployment (port 3306); env vars come from a Secret via `secretKeyRef` (renamed from `deployment-mysql.yml`) |
+| `mysql-service.yml` | `Service/mysql-service` | MySQL Service, `ClusterIP` port 3306, selector `app: mysql` |
+| `mysql-configmap.yml` | `ConfigMap/mysql-configmap` | MySQL ConfigMap (`mysql_host: mysql`) — created but not yet consumed by any manifest |
+| `phpmyadmin-deployment.yml` | `Deployment/phpmyadmin` | phpMyAdmin Deployment (port 80), `PMA_HOST` env — see caveats in [phpMyAdmin](#8-phpmyadmin) |
 | `mysql-secret.yml` | `Secret/mysql-secret` | **Local only — gitignored, never commit.** See [MySQL Secret](#mysql-secret) |
 
 ## Prerequisites
@@ -133,6 +136,20 @@ environment goes away. Plan around it:
 | Projects | Create freely, like the sessions in this repo | Fixed `<username>-dev` (and `-stage`) projects |
 | Best for | Reproducing these notes offline, repeatedly | Trying OpenShift without installing anything |
 
+## Projects (namespaces)
+
+OpenShift projects are Kubernetes namespaces. Everything in the sessions
+below ran in the `default` project:
+
+```sh
+oc projects          # list all projects; the current one is marked with *
+oc project           # show the current project: Using project "default".
+oc project default   # switch to a project
+oc new-project <name>            # create a project (your own CRC cluster;
+                                 # the hosted Sandbox only gives fixed ones)
+oc get pods --project <name>     # target another project without switching
+```
+
 ## 1. Pod
 
 ```sh
@@ -246,7 +263,7 @@ oc get pods
 ```
 
 The pod stayed `Error`/`Pending`: the image alone is not enough — MySQL needs
-its `MYSQL_*` environment variables, which `deployment-mysql.yml` supplies
+its `MYSQL_*` environment variables, which `mysql-deployment.yml` supplies
 from a Secret (next section). The flags above belong to *create*; on delete:
 
 ```sh
@@ -261,11 +278,11 @@ Then recreated declaratively. If a Deployment with that name already exists,
 creation fails with `AlreadyExists` — delete it first, or use `oc apply`:
 
 ```sh
-oc create -f deployment-mysql.yml
+oc create -f mysql-deployment.yml
 # Error from server (AlreadyExists): deployments.apps "mysql" already exists
 
 oc delete deployment mysql
-oc create -f deployment-mysql.yml
+oc create -f mysql-deployment.yml
 # deployment.apps/mysql created
 
 oc get pods
@@ -275,7 +292,7 @@ oc get pods
 
 ## 6. MySQL Secret
 
-`deployment-mysql.yml` reads four values from Secret `mysql-secret`. The keys
+`mysql-deployment.yml` reads four values from Secret `mysql-secret`. The keys
 must match **exactly**:
 
 | Key | Consumed as |
@@ -315,15 +332,131 @@ oc get secret
 >   --from-literal=MYSQL_PASSWORD='<password>'
 > ```
 
+## 7. MySQL Service and ConfigMap
+
+The MySQL Deployment alone is only reachable from inside the cluster —
+a Service gives it a stable ClusterIP/DNS name:
+
+```sh
+oc create -f mysql-deployment.yml
+# deployment.apps/mysql created
+
+oc create -f mysql-service.yml
+# service/mysql-service created
+
+oc get service
+# NAME            TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)    AGE
+# mysql-service   ClusterIP   10.217.4.133   <none>        3306/TCP   6s
+```
+
+`mysql-service.yml` is a plain ClusterIP Service (no `type:`/`targetPort:`):
+it selects `app: mysql` — matching the pod template labels in
+`mysql-deployment.yml` — and exposes port 3306, which is also the
+containerPort, so it forwards straight to the MySQL container.
+
+A ConfigMap was created next:
+
+```sh
+oc create -f mysql-configmap.yml
+# configmap/mysql-configmap created
+
+oc get cm            # `cm` is the short name for configmaps
+# NAME                DATA   AGE
+# mysql-configmap     1      9s
+```
+
+`mysql-configmap.yml` currently holds one key, `mysql_host: mysql`. Two
+caveats as written:
+
+- **Nothing consumes it yet** — no manifest references it with
+  `envFrom`/`configMapKeyRef`, so creating it has no effect on the MySQL pod.
+- **The value doesn't match the Service just created.** Pods reach MySQL via
+  the Service DNS name, which is `mysql-service`, not `mysql`
+  (watch for the same mismatch in phpMyAdmin below).
+
+## 8. phpMyAdmin
+
+`phpmyadmin-deployment.yml` adds a phpMyAdmin Deployment intended to
+administer MySQL through the UI:
+
+```sh
+oc create -f phpmyadmin-deployment.yml
+oc get deployment
+oc get pods
+```
+
+As written, it sets `MYSQL_ROOT_PASSWORD` (hard-coded value) and
+`PMA_HOST: mysql`, exposing container port 80. Caveats before relying on it —
+same mismatches as above:
+
+- `PMA_HOST` should be the Service name **`mysql-service`**, not `mysql`.
+- The hard-coded password value is the base64 *string*; used as a plain
+  `value:` it is sent literally, and it is also committed to git. Prefer
+  `valueFrom.secretKeyRef` against `mysql-secret`, like
+  `mysql-deployment.yml` does.
+- There is no Service for phpMyAdmin in this repo yet, so it would only be
+  reachable from inside the cluster (e.g. `oc port-forward`).
+
+## 9. Troubleshooting: hundreds of Evicted MySQL pods
+
+In a later session `oc get pods` listed *hundreds* of
+`mysql-7574bbf6ff-*` pods, nearly all `Evicted` (plus some
+`ContainerStatusUnknown`/`Error`), aged from 12h to 40h, with only one
+`Running`:
+
+- **Evicted** means the kubelet on the (single CRC) node terminated the pod
+  — typically node pressure (disk/memory/PID) or the node going away
+  (`ContainerStatusUnknown` is what a disappeared kubelet leaves behind).
+- Because a **Deployment** owns them, Kubernetes keeps creating a
+  replacement pod for every evicted one — so a failing/evicting app
+  accumulates a long list over hours instead of failing once.
+
+Diagnose before deleting anything:
+
+```sh
+oc get pods | grep -c Evicted        # how bad is it?
+oc describe node crc                 # pressure conditions (DiskPressure etc.)
+oc describe pod <a-recent-mysql-pod> # Events section says why it was evicted
+oc get events --sort-by=.lastTimestamp | tail
+```
+
+Cleanup that worked in this session — deleting the Deployment by file
+removed it *and* every pod it owned, evicted ones included:
+
+```sh
+oc delete -f mysql-deployment.yml
+# deployment.apps "mysql" deleted from default namespace
+
+oc get pods        # No resources found in default namespace.
+oc get deployment  # No resources found in default namespace.
+```
+
+Recreating it produced a single fresh pod, this time stuck in
+`ContainerCreating` — check `oc describe pod <name>` for the reason (image
+pull, or the Secret still defining only 3 keys vs. the 4 the Deployment
+requires: `oc get secret` showed `mysql-secret ... DATA 3`).
+
+Related shortcut used in the same session: resource *short names* work
+anywhere a type does, e.g. deleting the pre-existing `nginx-app` Service:
+
+```sh
+oc delete svc nginx-app
+# service "nginx-app" deleted from default namespace
+```
+
 ## Cleanup cheatsheet
 
 ```sh
 oc delete -f pod.yml                 # by file — safest while learning
 oc delete -f service.yml
 oc delete -f deployment.yml
-oc delete -f deployment-mysql.yml
+oc delete -f mysql-deployment.yml
+oc delete -f mysql-service.yml
+oc delete -f mysql-configmap.yml
+oc delete -f phpmyadmin-deployment.yml
 oc delete pod <name>                 # by type + name
 oc delete deployment <name>
+oc delete svc <name>                 # short names (svc, cm, ...) work too
 oc delete all --all                  # everything in the namespace (careful!)
 ```
 
@@ -340,6 +473,8 @@ oc delete all --all                  # everything in the namespace (careful!)
 | MySQL pod stuck `Error`/`Pending` | Missing `MYSQL_*` env; no Secret yet | Create `mysql-secret` with the exact keys above, then the Deployment |
 | `oc get pods -w` suspended | `Ctrl-Z` instead of `Ctrl-C` | Exit watch mode with `Ctrl-C` |
 | Deleted pod reappears with a new suffix | Pod is owned by a Deployment | Delete the Deployment to remove the app |
+| Hundreds of `Evicted` pods | Node pressure/eviction on the single CRC node; Deployment keeps replacing them | `oc describe node crc` / `oc describe pod <name>`, then `oc delete -f mysql-deployment.yml` clears the Deployment and all owned pods |
+| Pod stuck in `ContainerCreating` | Container not started yet (pulling, or config/Secret problem) | `oc describe pod <name>`; check `oc get secret` has all 4 `MYSQL_*` keys |
 
 ## Notes
 

@@ -1,0 +1,25 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: phpmyadmin
+spec:
+  selector:
+    matchLabels:
+      app: phpmyadmin
+  template:
+    metadata:
+      labels:
+        app: phpmyadmin
+    spec:
+      containers:
+      - name: phpmyadmin
+        image: phpmyadmin
+        env:
+        - name: MYSQL_ROOT_PASSWORD
+          value: cGE1NXdvcmQ=
+        - name: PMA_HOST
+          value: mysql
+        ports:
+        - containerPort: 80
+              
+      
