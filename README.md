@@ -533,7 +533,82 @@ despite the 1Gi request — the CRC hostpath CSI provisioner does not size the
 backing PV from the request the way a cloud provisioner would. Guest disk
 space is the real limit.
 
-## 10. Troubleshooting: hundreds of Evicted MySQL pods
+## 10. Logging in to pods and inspecting volumes
+
+### Get into a pod / run commands in it
+
+```sh
+oc get pods -w                                   # watch pod status
+oc exec -it pod/<pod-name> -- /bin/bash          # shell in the pod (bash images)
+oc exec pod/<pod-name> -- ls -la /usr/share/nginx/html
+oc exec pod/<pod-name> -- cat /etc/nginx/nginx.conf
+# MySQL client against the database:
+oc exec pod/<mysql-pod> -- mysql -uroot -p'<root-password>' appdb
+```
+
+> **Known issue in this cluster:** `oc exec` currently fails with
+> `failed calling webhook "validate-exec.devworkspace-controller.svc":
+> no endpoints available`. Workaround — run a throwaway client pod and read
+> its logs (used for the persistence test in §9):
+>
+> ```sh
+> oc run mysql-client --image=mysql --restart=Never \
+>   --env="MYSQL_ROOT_PASSWORD=<root-password>" \
+>   -- sh -c 'mysql -h mysql-service -uroot -p"$MYSQL_ROOT_PASSWORD" appdb -e "SHOW TABLES;"'
+> oc logs pod/mysql-client
+> oc delete pod mysql-client --grace-period=0 --force
+> ```
+
+Logs and node access:
+
+```sh
+oc logs deploy/mysql --tail=100        # logs (follows the Deployment's pod)
+oc logs -f pod/<pod-name>              # stream logs
+oc logs pod/<pod-name> --previous      # logs from the previous crash
+# Shell on the CRC VM itself (node-level inspection: df, crictl, journalctl):
+ssh -i ~/.crc/machines/crc/id_ed25519 -p 2222 core@127.0.0.1
+```
+
+Web UIs from the host (NodePort/ClusterIP are not forwarded by CRC, so
+port-forward first): `oc port-forward svc/phpmyadmin 8080:80`, then open
+http://localhost:8080 and log in as `root` with the `mysql-secret` root
+password.
+
+### Look at volumes (PV / PVC and where they are mounted)
+
+```sh
+oc get pv                              # all PersistentVolumes (cluster-scoped)
+oc get pvc                             # PVCs in the current namespace
+oc get pv,pvc                          # both together; check STATUS=Bound and CLAIM
+oc get storageclass                    # classes available (static vs dynamic)
+oc describe pv pv                      # backing store, claim ref, reclaim policy
+oc describe pvc mysql-pvc              # bound volume, capacity, events
+oc describe pvc nginx-pvc
+```
+
+Inside the live manifests — which volumes a pod/pod-template has and where
+they are mounted:
+
+```sh
+oc describe pod <pod-name>             # "Volumes:" and container "Mounts:" sections
+oc get pod <pod-name> -o yaml | grep -A30 -E '^    volumes:'
+oc get deployment mysql -o yaml | grep -A20 -E '^      volumes:'
+oc get deployment nginx -o yaml | grep -A20 -E '^      volumes:'
+```
+
+And from inside the pod / on the node, confirm the contents and backing path:
+
+```sh
+oc exec pod/<mysql-pod> -- df -h /var/lib/mysql
+oc exec pod/<mysql-pod> -- ls -la /var/lib/mysql
+oc exec pod/<nginx-pod> -- ls -la /usr/share/nginx/html /etc/authkey /etc/extra
+# hostPath PV backing directory (static pv -> nginx-pvc), inside the VM:
+ssh -i ~/.crc/machines/crc/id_ed25519 -p 2222 core@127.0.0.1 'ls -la /var/lib/pv-nginx'
+# dynamically provisioned PVs: backing path is under the CSI hostpath
+# provisioner's data root on the node — see `oc describe pv <pvc-uuid-name>`.
+```
+
+## 11. Troubleshooting: hundreds of Evicted MySQL pods
 
 In a later session `oc get pods` listed *hundreds* of
 `mysql-7574bbf6ff-*` pods, nearly all `Evicted` (plus some
