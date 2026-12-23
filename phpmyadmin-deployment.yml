@@ -16,9 +16,12 @@ spec:
         image: phpmyadmin
         env:
         - name: MYSQL_ROOT_PASSWORD
-          value: cGE1NXdvcmQ=
+          valueFrom:
+            secretKeyRef:
+              name: mysql-secret
+              key: MYSQL_ROOT_PASSWORD
         - name: PMA_HOST
-          value: mysql
+          value: mysql-service
         ports:
         - containerPort: 80
               

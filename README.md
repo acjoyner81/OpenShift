@@ -385,19 +385,91 @@ oc get deployment
 oc get pods
 ```
 
-As written, it sets `MYSQL_ROOT_PASSWORD` (hard-coded value) and
+As written originally, it set `MYSQL_ROOT_PASSWORD` (hard-coded value) and
 `PMA_HOST: mysql`, exposing container port 80. Caveats before relying on it —
 same mismatches as above:
 
 - `PMA_HOST` should be the Service name **`mysql-service`**, not `mysql`.
+  _Fixed in `phpmyadmin-deployment.yml`._
 - The hard-coded password value is the base64 *string*; used as a plain
   `value:` it is sent literally, and it is also committed to git. Prefer
   `valueFrom.secretKeyRef` against `mysql-secret`, like
-  `mysql-deployment.yml` does.
-- There is no Service for phpMyAdmin in this repo yet, so it would only be
-  reachable from inside the cluster (e.g. `oc port-forward`).
+  `mysql-deployment.yml` does. _Also fixed: the Deployment now reads
+  `MYSQL_ROOT_PASSWORD` from `mysql-secret` (recreate the Deployment with
+  `oc delete deployment phpmyadmin && oc apply -f phpmyadmin-deployment.yml`
+  — a plain `oc apply` over the old object merges the old `value:` with the
+  new `valueFrom:` and is rejected as invalid)._
+- A phpMyAdmin Service now exists: `phpmyadmin-service.yml` (NodePort,
+  mapped to `32148` when created). NodePort is not forwarded to the macOS
+  host by CRC, so from the host use
+  `oc port-forward svc/phpmyadmin 8080:80` and open http://localhost:8080.
 
-## 9. Troubleshooting: hundreds of Evicted MySQL pods
+## 9. Persistent Volume for MySQL data
+
+Pods and Deployments are ephemeral: when a MySQL pod is deleted (or evicted
+under node pressure, see Troubleshooting below), everything in its container
+writable layer — including the MySQL data directory — is lost with it, because
+`mysql-deployment.yml` defines no volumes. A PersistentVolume (PV) provides
+storage whose lifecycle is independent of any pod.
+
+`persistent-volume.yml` (new) defines a cluster-scoped, statically provisioned
+PV backed by an NFS share:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: pv
+spec:
+  storageClassName: static
+  capacity:
+    storage: 1Gi
+  accessModes:
+    - ReadWriteOnce
+  nfs:
+    server: 192.168.37.128
+    path: /var/nfs
+```
+
+Reasoning and caveats:
+
+- **A PV alone cannot be used by a pod.** A PersistentVolumeClaim (PVC) must
+  bind to it, matching `storageClassName`, capacity, and access modes. The
+  companion `mysql-pvc.yml` (new) requests exactly this PV
+  (`storageClassName: static`, `1Gi`, `ReadWriteOnce`). Binding is 1:1: one
+  PVC claims one PV. `static` bypasses dynamic provisioning, so the PVC must
+  name the class explicitly or it will not bind to this hand-made PV.
+- **Create order:** PV first, then PVC, then (next step, not yet wired into
+  `mysql-deployment.yml`) mount the PVC in the MySQL pod template at the
+  MySQL data directory, e.g. add `volumeMounts: [{name: mysql-data,
+  mountPath: /var/lib/mysql}]` to the container and `volumes:
+  [{name: mysql-data, persistentVolumeClaim: {claimName: mysql-pvc}}]` to
+  the pod spec, then `oc apply -f mysql-deployment.yml`. Until the PVC
+  exists and is `Bound`, a pod mounting it stays `Pending`.
+- **NFS reachability is not yet verified.** The CRC guest must be able to
+  reach `192.168.37.128` and the export `/var/nfs` must allow the guest
+  subnet. Test from inside the cluster before relying on it (e.g. a
+  throwaway pod running `nc -vz 192.168.37.128 2049`).
+- **Reclaim policy** defaults to `Retain` for a hand-created PV: deleting
+  the PVC leaves the PV in `Released` state and the NFS data in place until
+  both are removed manually. Reusing it for a new PVC then requires clearing
+  the old claim.
+- **Size:** 1Gi is a starting point for learning MySQL; watch
+  `oc get pv,pvc` and MySQL growth before trusting it with real data.
+
+Commands:
+
+```sh
+crc start   # once, if the cluster is stopped
+oc create -f persistent-volume.yml   # PV "pv" (cluster-scoped, created once)
+oc create -f mysql-pvc.yml           # PVC "mysql-pvc" -> binds PV "pv"
+oc get pv,pvc                        # pv Available/Bound, mysql-pvc Bound
+# then mount it in mysql-deployment.yml as above and:
+oc apply -f mysql-deployment.yml
+oc get pods -w                       # MySQL pod should reach Running
+```
+
+## 10. Troubleshooting: hundreds of Evicted MySQL pods
 
 In a later session `oc get pods` listed *hundreds* of
 `mysql-7574bbf6ff-*` pods, nearly all `Evicted` (plus some
@@ -454,6 +526,8 @@ oc delete -f mysql-deployment.yml
 oc delete -f mysql-service.yml
 oc delete -f mysql-configmap.yml
 oc delete -f phpmyadmin-deployment.yml
+oc delete -f mysql-pvc.yml            # releases PV "pv"; NFS data remains (Retain)
+oc delete -f persistent-volume.yml    # only after the PVC above is deleted
 oc delete pod <name>                 # by type + name
 oc delete deployment <name>
 oc delete svc <name>                 # short names (svc, cm, ...) work too
@@ -475,6 +549,9 @@ oc delete all --all                  # everything in the namespace (careful!)
 | Deleted pod reappears with a new suffix | Pod is owned by a Deployment | Delete the Deployment to remove the app |
 | Hundreds of `Evicted` pods | Node pressure/eviction on the single CRC node; Deployment keeps replacing them | `oc describe node crc` / `oc describe pod <name>`, then `oc delete -f mysql-deployment.yml` clears the Deployment and all owned pods |
 | Pod stuck in `ContainerCreating` | Container not started yet (pulling, or config/Secret problem) | `oc describe pod <name>`; check `oc get secret` has all 4 `MYSQL_*` keys |
+| `bind: address already in use` on `crc start` (`docker.sock`) | Stale socket left by an interrupted start; `crc stop` does not remove it | Restart the daemon (`launchctl kickstart -k gui/$(id -u)/com.redhat.crc.daemon`), `rm ~/.crc/machines/crc/docker.sock`, then `crc start` |
+| `oc` reports missing config though `~/.kube/config` exists | Empty `current-context` in `~/.kube/config` | Merge CRC's kubeconfig in (backup first): `KUBECONFIG=$HOME/.crc/machines/crc/kubeconfig:$HOME/.kube/config.bak oc config view --flatten > /tmp/merged && cp /tmp/merged ~/.kube/config`, leaving the `admin` (crc) context current |
+| PV exists but no pod can use it / PVC stays `Pending` | A `PersistentVolume` alone is unusable; a matching `PersistentVolumeClaim` must bind it | Create the PVC with the same `storageClassName`, capacity, and access modes (see Persistent Volumes above) |
 
 ## Notes
 
