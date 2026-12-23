@@ -413,7 +413,11 @@ writable layer — including the MySQL data directory — is lost with it, becau
 storage whose lifecycle is independent of any pod.
 
 `persistent-volume.yml` (new) defines a cluster-scoped, statically provisioned
-PV backed by an NFS share:
+PV backed by an NFS share. **The values are examples only**, copied from a
+[YouTube tutorial](https://www.youtube.com/watch?v=7prd-nSw-IU&list=PLOKCW4JeWeFzsff9Fs4unztpZ6SGc-rms&index=22):
+no NFS server has been set up for this project yet and nothing has been
+created from this file. Replace the server, path, and size with your own
+storage before applying it:
 
 ```yaml
 apiVersion: v1
@@ -446,10 +450,12 @@ Reasoning and caveats:
   [{name: mysql-data, persistentVolumeClaim: {claimName: mysql-pvc}}]` to
   the pod spec, then `oc apply -f mysql-deployment.yml`. Until the PVC
   exists and is `Bound`, a pod mounting it stays `Pending`.
-- **NFS reachability is not yet verified.** The CRC guest must be able to
-  reach `192.168.37.128` and the export `/var/nfs` must allow the guest
-  subnet. Test from inside the cluster before relying on it (e.g. a
-  throwaway pod running `nc -vz 192.168.37.128 2049`).
+- **NFS reachability is not yet verified — and the server is a placeholder.**
+  `192.168.37.128` came from the tutorial and may not exist on your network.
+  Once you point `server:`/`path:` at an NFS share you control, the CRC guest
+  must be able to reach it and the export must allow the guest subnet. Test
+  from inside the cluster before relying on it (e.g. a throwaway pod running
+  `nc -vz <your-server> 2049`).
 - **Reclaim policy** defaults to `Retain` for a hand-created PV: deleting
   the PVC leaves the PV in `Released` state and the NFS data in place until
   both are removed manually. Reusing it for a new PVC then requires clearing
