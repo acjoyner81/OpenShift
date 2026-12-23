@@ -1,17 +1,18 @@
-# EXAMPLE ONLY: values adapted from a tutorial video
-# (https://www.youtube.com/watch?v=7prd-nSw-IU). No NFS server has been set up
-# for this project yet -- replace server/path (and size if needed) with your
-# own storage before applying. Nothing has been created from this file yet.
+# Adapted from a tutorial video
+# (https://www.youtube.com/watch?v=7prd-nSw-IU) which used an NFS PV
+# (server 192.168.37.128, path /var/nfs). No NFS server is available here, so
+# for single-node CRC the backing store is a hostPath directory on the node
+# itself (/var/lib/pv-nginx inside the CRC VM). Bound by nginx-pvc.yml.
 apiVersion: v1
 kind: PersistentVolume
 metadata:
   name: pv
 spec:
-  storageClassName: static
+  storageClassName: static # must match the storageClassName in the PVC. It will Bound to the StorageClass with the same name. If no StorageClass is specified, it will be bound to the default StorageClass.
   capacity:
-    storage: 1Gi
+    storage: 1Gi # Update as needed for your storage requirements
   accessModes:
     - ReadWriteOnce
-  nfs:  
-    server: 192.168.37.128
-    path: /var/nfs
+  hostPath:
+    path: /var/lib/pv-nginx
+    type: DirectoryOrCreate

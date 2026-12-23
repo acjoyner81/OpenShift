@@ -475,6 +475,64 @@ oc apply -f mysql-deployment.yml
 oc get pods -w                       # MySQL pod should reach Running
 ```
 
+### As set up locally (Dec 23) — hostPath PV for nginx, dynamic PVC for MySQL
+
+The NFS example above was adapted for single-node CRC (no NFS server exists
+here): `persistent-volume.yml` now backs PV `pv` with a `hostPath` directory
+inside the CRC VM (`/var/lib/pv-nginx`, `DirectoryOrCreate`). Two storage
+paths are in use at once:
+
+- **Static (tutorial flow):** PV `pv` (`storageClassName: static`, 1Gi,
+  RWO) → `nginx-pvc.yml` PVC (same class/capacity) → **Bound**. The nginx
+  Deployment mounts it at `/usr/share/nginx/html`.
+- **Dynamic:** `mysql-pvc.yml` omits `storageClassName`, so the cluster
+  default `crc-csi-hostpath-provisioner` provisions a PV on first use
+  (`WaitForFirstConsumer` — the PVC stays `Pending` until a pod consuming it
+  is scheduled). `mysql-deployment.yml` mounts it at `/var/lib/mysql`.
+
+`nginx.yml` needed three fixes before it would run: `appVersion:` →
+`apiVersion:`, the `volumeMounts` name (`nginx-vol`) did not match any
+volume (was `nginx-config-volume`), and `containerPort: 8080` → `80`
+(nginx's default listen port).
+
+`nginx-secret.yml` (`auth.key`) and `nginx-configmap.yml` (`nginx.extra`)
+are tutorial examples, applied to the cluster but **not yet consumed as
+functional nginx config** — `nginx.extra` is not a valid nginx directive, so
+do not mount it as the main config. `nginx-deploy-secret.yml` is the nginx
+Deployment variant that mounts all three volumes (`/etc/authkey` from the
+Secret, `/etc/extra` from the ConfigMap, `/usr/share/nginx/html` from the
+PVC); its `selector:` had to sit under `spec:` (a top-level `selector:` is
+ignored and the apply then fails on the immutable selector), and the PVC
+volume needed its own `volumeMount`. Because the filename matches the
+`*secret*.yml` gitignore rule but the file contains no secret values (only
+references), it is force-added to git (`git add -f nginx-deploy-secret.yml`);
+`nginx-secret.yml` itself stays local and ignored.
+
+```sh
+oc apply -f persistent-volume.yml   # pv (hostPath, static)
+oc apply -f nginx-pvc.yml           # binds pv
+oc apply -f mysql-pvc.yml           # dynamic, Pending until MySQL pod schedules
+oc apply -f nginx-secret.yml        # example Secret (gitignored locally)
+oc apply -f nginx-configmap.yml     # example ConfigMap
+oc apply -f nginx.yml               # or nginx-deploy-secret.yml for all mounts
+oc apply -f mysql-deployment.yml    # now mounts mysql-pvc at /var/lib/mysql
+oc rollout status deployment/nginx
+oc get pv,pvc                       # both PVCs Bound
+oc describe pod -l app=nginx        # Mounts: /etc/authkey, /etc/extra, html
+```
+
+Persistence was verified for MySQL: a row inserted via a throwaway client
+pod (`oc run … -- mysql -h mysql-service …`) was still there after deleting
+the MySQL pod and letting the Deployment recreate it on the same PVC.
+(`oc exec` cannot be used for this in this cluster — the
+`validate-exec.devworkspace-controller` webhook has no endpoints — so the
+client-pod pattern above is the workaround.)
+
+Note on capacity: after provisioning, the dynamic MySQL PV reported 30Gi
+despite the 1Gi request — the CRC hostpath CSI provisioner does not size the
+backing PV from the request the way a cloud provisioner would. Guest disk
+space is the real limit.
+
 ## 10. Troubleshooting: hundreds of Evicted MySQL pods
 
 In a later session `oc get pods` listed *hundreds* of
@@ -558,6 +616,9 @@ oc delete all --all                  # everything in the namespace (careful!)
 | `bind: address already in use` on `crc start` (`docker.sock`) | Stale socket left by an interrupted start; `crc stop` does not remove it | Restart the daemon (`launchctl kickstart -k gui/$(id -u)/com.redhat.crc.daemon`), `rm ~/.crc/machines/crc/docker.sock`, then `crc start` |
 | `oc` reports missing config though `~/.kube/config` exists | Empty `current-context` in `~/.kube/config` | Merge CRC's kubeconfig in (backup first): `KUBECONFIG=$HOME/.crc/machines/crc/kubeconfig:$HOME/.kube/config.bak oc config view --flatten > /tmp/merged && cp /tmp/merged ~/.kube/config`, leaving the `admin` (crc) context current |
 | PV exists but no pod can use it / PVC stays `Pending` | A `PersistentVolume` alone is unusable; a matching `PersistentVolumeClaim` must bind it | Create the PVC with the same `storageClassName`, capacity, and access modes (see Persistent Volumes above) |
+| All pods `Pending`, node tainted `disk-pressure` | CRC guest disk >~80% full (rotated apiserver audit logs are 200MB each) | Free space in the guest over SSH, e.g. `sudo bash -c 'rm -f /var/log/kube-apiserver/audit-*.log /var/log/openshift-apiserver/audit-*.log'` (quote the glob inside the sudo shell — an unprivileged shell cannot expand it in the root-only log dir), plus dangling-image prune; pressure clears once ~7GB+ is available on `/var` |
+| `oc exec` fails: webhook `validate-exec.devworkspace-controller` has no endpoints | DevWorkspace operator/webhook is not running in this CRC cluster | Use a throwaway client pod instead: `oc run <name> --image=mysql --restart=Never -- mysql -h mysql-service …`, read `oc logs`, then delete the pod |
+| Deployment apply fails on `spec.selector` / pod never starts | `selector:` placed at top level instead of under `spec:`, or `volumeMounts[].name` matches no `volumes[].name` | Put `selector.matchLabels` under `spec:` matching the template labels, and keep volume/mount names identical (see `nginx-deploy-secret.yml`) |
 
 ## Notes
 

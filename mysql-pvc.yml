@@ -3,7 +3,8 @@ kind: PersistentVolumeClaim
 metadata:
   name: mysql-pvc
 spec:
-  storageClassName: static
+  # No storageClassName: uses the cluster default
+  # (crc-csi-hostpath-provisioner) for dynamic provisioning.
   accessModes:
     - ReadWriteOnce
   resources:
