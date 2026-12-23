@@ -546,18 +546,31 @@ oc exec pod/<pod-name> -- cat /etc/nginx/nginx.conf
 oc exec pod/<mysql-pod> -- mysql -uroot -p'<root-password>' appdb
 ```
 
-> **Known issue in this cluster:** `oc exec` currently fails with
-> `failed calling webhook "validate-exec.devworkspace-controller.svc":
-> no endpoints available`. Workaround — run a throwaway client pod and read
-> its logs (used for the persistence test in §9):
->
-> ```sh
-> oc run mysql-client --image=mysql --restart=Never \
->   --env="MYSQL_ROOT_PASSWORD=<root-password>" \
->   -- sh -c 'mysql -h mysql-service -uroot -p"$MYSQL_ROOT_PASSWORD" appdb -e "SHOW TABLES;"'
-> oc logs pod/mysql-client
-> oc delete pod mysql-client --grace-period=0 --force
-> ```
+**Exec webhook fix (applied Dec 23):** `oc exec` originally failed with
+`failed calling webhook "validate-exec.devworkspace-controller.svc":
+no endpoints available`, because every DevWorkspace webhook pod was dead.
+Fixed by removing only the `validate-exec` webhook from the
+`controller.devfile.io` ValidatingWebhookConfiguration (backup first; the
+`validate-devfile` webhook was left in place):
+
+```sh
+oc get validatingwebhookconfiguration controller.devfile.io -o yaml \
+  > /tmp/controller.devfile.io.webhook.bak.yaml
+oc get validatingwebhookconfiguration controller.devfile.io -o json \
+  | python3 -c "import sys,json; d=json.load(sys.stdin); d['webhooks']=[w for w in d['webhooks'] if not w['name'].startswith('validate-exec')]; json.dump(d,sys.stdout)" \
+  | oc replace -f -
+```
+
+If exec ever breaks again, a throwaway client pod is the fallback (used for
+the persistence test in §9):
+
+```sh
+oc run mysql-client --image=mysql --restart=Never \
+  --env="MYSQL_ROOT_PASSWORD=<root-password>" \
+  -- sh -c 'mysql -h mysql-service -uroot -p"$MYSQL_ROOT_PASSWORD" appdb -e "SHOW TABLES;"'
+oc logs pod/mysql-client
+oc delete pod mysql-client --grace-period=0 --force
+```
 
 Logs and node access:
 
@@ -573,6 +586,43 @@ Web UIs from the host (NodePort/ClusterIP are not forwarded by CRC, so
 port-forward first): `oc port-forward svc/phpmyadmin 8080:80`, then open
 http://localhost:8080 and log in as `root` with the `mysql-secret` root
 password.
+
+### Worked example: write a file into a mounted volume
+
+Interactive session in the nginx pod, writing into the `nginx-pvc` mount:
+
+```sh
+oc exec -it pod/<nginx-pod> sh
+cd /usr/share/nginx/html
+pwd                                                          # /usr/share/nginx/html
+touch volume-test.txt
+echo "hello-from-volume-created-via-oc-exec" > volume-test.txt
+ls -la                                                       # volume-test.txt present
+cat volume-test.txt
+curl -s http://127.0.0.1/volume-test.txt                     # nginx serves the PVC file (HTTP 200)
+exit
+# A brand-new exec session still sees it (it lives on the volume, not the pod):
+oc exec pod/<nginx-pod> -- ls -la /usr/share/nginx/html
+# And the same file is at the PV's backing location on the node:
+ssh -i ~/.crc/machines/crc/id_ed25519 -p 2222 core@127.0.0.1 \
+  'ls -la /var/lib/pv-nginx; cat /var/lib/pv-nginx/volume-test.txt'
+```
+
+Two permission gotchas hit on the first attempt, both fixed at the backing
+directory on the node (`/var/lib/pv-nginx`):
+
+1. `touch: Permission denied` — OpenShift may run the container as a
+   non-root UID while the directory is root-owned `755`. Fix:
+   `sudo chmod 777 /var/lib/pv-nginx` (proper pods would instead set
+   `securityContext.fsGroup` or an init container to own the directory).
+2. Still `Permission denied` as root with `777` — SELinux: `hostPath`
+   volumes are not relabeled for the pod's MCS categories. Fix by matching
+   the pod's label, e.g. `sudo chcon -Rt svirt_sandbox_file_t -l s0 /var/lib/pv-nginx`
+   (pod context: `cat /proc/self/attr/current` inside the pod).
+
+For MySQL the same pattern applies with a twist — don't `touch` files in
+`/var/lib/mysql` (it is the live datadir: `appdb/`, `ibdata*`, binlogs).
+Just look: `oc exec pod/<mysql-pod> -- sh -c 'df -h /var/lib/mysql; ls /var/lib/mysql'`.
 
 ### Look at volumes (PV / PVC and where they are mounted)
 
@@ -692,7 +742,8 @@ oc delete all --all                  # everything in the namespace (careful!)
 | `oc` reports missing config though `~/.kube/config` exists | Empty `current-context` in `~/.kube/config` | Merge CRC's kubeconfig in (backup first): `KUBECONFIG=$HOME/.crc/machines/crc/kubeconfig:$HOME/.kube/config.bak oc config view --flatten > /tmp/merged && cp /tmp/merged ~/.kube/config`, leaving the `admin` (crc) context current |
 | PV exists but no pod can use it / PVC stays `Pending` | A `PersistentVolume` alone is unusable; a matching `PersistentVolumeClaim` must bind it | Create the PVC with the same `storageClassName`, capacity, and access modes (see Persistent Volumes above) |
 | All pods `Pending`, node tainted `disk-pressure` | CRC guest disk >~80% full (rotated apiserver audit logs are 200MB each) | Free space in the guest over SSH, e.g. `sudo bash -c 'rm -f /var/log/kube-apiserver/audit-*.log /var/log/openshift-apiserver/audit-*.log'` (quote the glob inside the sudo shell — an unprivileged shell cannot expand it in the root-only log dir), plus dangling-image prune; pressure clears once ~7GB+ is available on `/var` |
-| `oc exec` fails: webhook `validate-exec.devworkspace-controller` has no endpoints | DevWorkspace operator/webhook is not running in this CRC cluster | Use a throwaway client pod instead: `oc run <name> --image=mysql --restart=Never -- mysql -h mysql-service …`, read `oc logs`, then delete the pod |
+| `oc exec` fails: webhook `validate-exec.devworkspace-controller` has no endpoints | DevWorkspace webhook pods dead; the `validate-exec` webhook in `controller.devfile.io` points at a service with no endpoints | Remove just that webhook entry (backup first — see §10), or use a throwaway client pod: `oc run <name> --image=mysql --restart=Never -- mysql -h mysql-service …`, read `oc logs`, then delete the pod |
+| `touch` in a mounted volume: `Permission denied` even as root/`777` | SELinux MCS labels: `hostPath` volumes are not relabeled for the pod's categories | Relabel the backing directory to the pod's context on the node (`sudo chcon -Rt svirt_sandbox_file_t … /var/lib/pv-nginx`, see §10) |
 | Deployment apply fails on `spec.selector` / pod never starts | `selector:` placed at top level instead of under `spec:`, or `volumeMounts[].name` matches no `volumes[].name` | Put `selector.matchLabels` under `spec:` matching the template labels, and keep volume/mount names identical (see `nginx-deploy-secret.yml`) |
 
 ## Notes
